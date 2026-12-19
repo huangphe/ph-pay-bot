@@ -18,5 +18,5 @@ jobs:
           if [ -z "$URL" ]; then
             URL="https://ph-pay-bot-febv.onrender.com"
           fi
-          echo "Pinging $URL..."
-          curl -s -f -m 30 "$URL" || echo "Ping request sent (waking up or waiting)"
+          echo "Pinging $URL/..."
+          curl -sS -f --max-time 75 --retry 2 --retry-delay 5 "$URL/" || echo "Ping request sent (waking up or waiting)"

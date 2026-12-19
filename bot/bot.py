@@ -6,9 +6,11 @@
 
 import os
 import re
+import json
 import logging
 import asyncio
 from datetime import datetime, timezone, timedelta, time
+from urllib.parse import urlsplit, parse_qs
 from dotenv import load_dotenv
 
 from telegram import (
@@ -31,7 +33,7 @@ load_dotenv()
 # ── 設定 ──────────────────────────────────────────────────
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 DASHBOARD_URL  = os.environ.get("DASHBOARD_URL", "https://dashboard-eight-woad-51.vercel.app").strip()
-PUSH_TOKEN     = os.environ.get("PUSH_TOKEN", "default_token_please_change").strip()
+PUSH_TOKEN     = os.environ.get("PUSH_TOKEN", "cf_push_8f2a9").strip()
 WEBHOOK_URL    = os.environ.get("WEBHOOK_URL", os.environ.get("RENDER_EXTERNAL_URL", "")).strip()
 PORT           = int(os.environ.get("PORT", 10000))
 
@@ -440,14 +442,39 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> Non
 
 # ── 每日定時推送任務 ────────────────────────────────────────
 
-async def daily_summary_push(context: ContextTypes.DEFAULT_TYPE) -> None:
+_last_pushed_date: str | None = None
+
+async def daily_summary_push(
+    context: ContextTypes.DEFAULT_TYPE | None = None,
+    *,
+    bot=None,
+    target_date: str | None = None,
+    force: bool = False,
+) -> dict:
     """每日定時推送當日及當月支出摘要，週日自動附帶 AI 財務週報洞察"""
+    global _last_pushed_date
     try:
-        logger.info("🚀 開始執行每日自動推送任務")
-        bot = context.bot
-        expenses = db.get_today_summary()
-        month_total = db.get_current_month_total()
-        
+        now_tw = datetime.now(timezone(timedelta(hours=8)))
+        if target_date:
+            effective_date = target_date.split("T")[0]
+        elif now_tw.hour < 4:
+            effective_date = (now_tw - timedelta(days=1)).date().isoformat()
+        else:
+            effective_date = now_tw.date().isoformat()
+
+        if not force and _last_pushed_date == effective_date:
+            logger.info(f"⏭️ {effective_date} 已推播過，略過重複發送")
+            return {"status": "skipped", "date": effective_date, "reason": "already_pushed"}
+
+        logger.info(f"🚀 開始執行每日自動推送任務 (日期: {effective_date}, force={force})")
+        actual_bot = bot or (context.bot if context else None)
+        if not actual_bot:
+            logger.error("❌ 無法取得 Bot 實體，推播中止")
+            return {"status": "error", "reason": "no_bot"}
+
+        expenses = db.get_today_summary(target_date=effective_date)
+        month_total = db.get_current_month_total(target_date=effective_date)
+
         if not expenses:
             msg = "🌙 *今日結算*\n今日無支出紀錄，早點休息吧！"
         else:
@@ -461,40 +488,96 @@ async def daily_summary_push(context: ContextTypes.DEFAULT_TYPE) -> None:
         msg += f"\n\n📊 *本月累計支出：{fmt_money(month_total)}*"
 
         # 功能 6：每週日自動附帶 AI 財務週報洞察
-        now_tw = datetime.now(timezone(timedelta(hours=8)))
         if now_tw.weekday() == 6:  # 0=週一, 6=週日
-            m_data = db.get_month_detail_summary()
+            m_data = db.get_month_detail_summary(target_date=effective_date)
             insight = await ai.generate_financial_insight(m_data)
             if insight:
                 msg += f"\n\n🌟 *本週 AI 財務管家洞察評語*：\n{insight}"
 
         targets = ALLOWED_USER_IDS or set(USER_NAME_MAP.keys())
+        sent_count = 0
         for user_id in targets:
             try:
-                await bot.send_message(chat_id=user_id, text=msg, parse_mode="Markdown")
+                await actual_bot.send_message(chat_id=user_id, text=msg, parse_mode="Markdown")
+                sent_count += 1
                 logger.info(f"📨 已向 ID:{user_id} 發送推送")
             except Exception as e:
-                logger.error(f"❌ 發送每日推送失敗 (user_id: {user_id}): {e}")
-                
+                logger.warning(f"⚠️ Markdown 推播失敗，改用純文字重送 (user_id: {user_id}): {e}")
+                try:
+                    await actual_bot.send_message(chat_id=user_id, text=msg)
+                    sent_count += 1
+                    logger.info(f"📨 已以純文字向 ID:{user_id} 發送推送")
+                except Exception as e2:
+                    logger.error(f"❌ 發送每日推送失敗 (user_id: {user_id}): {e2}")
+
+        if sent_count > 0 and not force:
+            _last_pushed_date = effective_date
+
+        return {"status": "sent", "date": effective_date, "sent_count": sent_count}
+
     except Exception as e:
         logger.error(f"💥 daily_summary_push 發生未預期錯誤: {e}", exc_info=True)
+        return {"status": "error", "reason": str(e)}
 
-# ── Render HTTP 存活檢查服務 ─────────────────────────────
+# ── Render HTTP 存活檢查與外部推播觸發服務 ─────────────────────
 
-async def _handle_http_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+def _build_http_response(status_line: str, payload: dict, head_only: bool = False) -> bytes:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    header = (
+        f"HTTP/1.1 {status_line}\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("utf-8")
+    return header if head_only else header + body
+
+async def _handle_http_client(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    application: Application,
+) -> None:
     try:
-        await reader.readline()
-        response = (
-            b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: application/json; charset=utf-8\r\n"
-            b"Content-Length: 32\r\n"
-            b"Connection: close\r\n\r\n"
-            b'{"status":"ok","bot":"ph-pay-bot"}'
-        )
+        request_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+        if not request_line:
+            return
+        parts = request_line.decode("utf-8", errors="replace").strip().split()
+        method = parts[0].upper() if len(parts) >= 1 else "GET"
+        raw_target = parts[1] if len(parts) >= 2 else "/"
+
+        # 讀完剩餘 HTTP headers 直到空行，避免客戶端收到 TCP Reset
+        while True:
+            header_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
+            if not header_line or header_line in (b"\r\n", b"\n"):
+                break
+
+        parsed = urlsplit(raw_target)
+        path = parsed.path
+        params = parse_qs(parsed.query)
+        head_only = method == "HEAD"
+
+        if path in ("/", "/health", "/healthz"):
+            response = _build_http_response("200 OK", {"status": "ok", "bot": "ph-pay-bot"}, head_only)
+        elif path == "/api/push-daily-summary":
+            token = params.get("token", [""])[0].strip()
+            if not PUSH_TOKEN or token != PUSH_TOKEN:
+                response = _build_http_response("401 Unauthorized", {"status": "error", "message": "Unauthorized"}, head_only)
+            else:
+                date_param = params.get("date", [None])[0]
+                force_raw = params.get("force", [""])[0].strip().lower()
+                force_param = force_raw in ("1", "true", "yes")
+                res = await daily_summary_push(
+                    bot=application.bot,
+                    target_date=date_param,
+                    force=force_param,
+                )
+                response = _build_http_response("200 OK", res, head_only)
+        else:
+            response = _build_http_response("404 Not Found", {"status": "error", "message": "Not Found"}, head_only)
+
         writer.write(response)
         await writer.drain()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"HTTP 連線處理例外: {e}")
     finally:
         try:
             writer.close()
@@ -502,10 +585,14 @@ async def _handle_http_client(reader: asyncio.StreamReader, writer: asyncio.Stre
         except Exception:
             pass
 
-async def start_http_server(port: int) -> None:
+async def start_http_server(port: int, application: Application) -> None:
     try:
-        server = await asyncio.start_server(_handle_http_client, "0.0.0.0", port)
-        logger.info(f"🌐 Render 存活檢查 HTTP 伺服器已啟動於 0.0.0.0:{port}")
+        server = await asyncio.start_server(
+            lambda r, w: _handle_http_client(r, w, application),
+            "0.0.0.0",
+            port,
+        )
+        logger.info(f"🌐 Render 存活檢查與推播觸發 HTTP 伺服器已啟動於 0.0.0.0:{port}")
         async with server:
             await server.serve_forever()
     except Exception as e:
@@ -517,9 +604,9 @@ async def post_init(application: Application) -> None:
     """Bot 啟動後設置選單指令、清除殘留 Webhook 並啟動 HTTP 存活檢查端口"""
     logger.info("🔧 正在初始化 Bot 設定...")
 
-    # 1. 立即啟動原生 HTTP 伺服器供 Render 進行健康檢查及 Keepalive
+    # 1. 立即啟動原生 HTTP 伺服器供 Render 進行健康檢查、Keepalive 及外部推播觸發
     port = int(os.environ.get("PORT", 10000))
-    asyncio.create_task(start_http_server(port))
+    asyncio.create_task(start_http_server(port, application))
 
     # 2. 清理舊有 Webhook，但不清空待處理訊息 (drop_pending_updates=False)
     await application.bot.delete_webhook(drop_pending_updates=False)
